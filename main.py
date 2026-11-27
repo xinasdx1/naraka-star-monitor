@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Monitor NARAKA: BLADEPOINT Star items on Steam Community Market."""
+"""Notify Telegram when a new NARAKA Star Non-CN market item appears.
 
+One scan per execution. Schedule with GitHub Actions and persist the state file.
+"""
 import json
 import os
 import re
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -13,14 +14,14 @@ import requests
 
 APP_ID = 1203220
 CURRENCY = 3  # EUR
-INTERVAL_SECONDS = 300  # 5 minutes
-TARGET_PRICE_EUR = 500.00
+SEARCH_QUERY = "Star -"
 REGION_FILTER = "Non-CN"
-STATE_FILE = Path("naraka_star_prices.json")
+PAGE_SIZE = 100
+MAX_RESULTS = 1000
+STATE_FILE = Path("naraka_star_seen.json")
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-
 STEAM_URL = "https://steamcommunity.com/market/search/render/"
 HEADERS = {
     "User-Agent": "Mozilla/5.0",
@@ -36,10 +37,7 @@ def price_to_number(value):
     if not s:
         return None
     if "," in s and "." in s:
-        if s.rfind(",") > s.rfind("."):
-            s = s.replace(".", "").replace(",", ".")
-        else:
-            s = s.replace(",", "")
+        s = s.replace(".", "").replace(",", ".") if s.rfind(",") > s.rfind(".") else s.replace(",", "")
     elif "," in s:
         s = s.replace(",", ".")
     try:
@@ -49,147 +47,105 @@ def price_to_number(value):
 
 
 def fetch_star_items(session):
-    params = {
-        "query": "Star -",
-        "start": 0,
-        "count": 100,
-        "search_descriptions": 0,
-        "sort_column": "popular",
-        "sort_dir": "desc",
-        "appid": APP_ID,
-        "norender": 1,
-        "currency": CURRENCY,
-    }
-    response = session.get(STEAM_URL, params=params, timeout=25)
-    response.raise_for_status()
-    data = response.json()
-    if not data.get("success"):
-        raise RuntimeError(f"Steam market returned success={data.get('success')}")
-
-    items = {}
-    for item in data.get("results", []):
-        name = (item.get("hash_name") or item.get("name") or "").strip()
-        if not name.startswith("Star -"):
-            continue
-        # Only include results whose market name explicitly says Non-CN.
-        if REGION_FILTER.casefold() not in name.casefold():
-            continue
-        price_text = item.get("sell_price_text") or item.get("sell_price")
-        price = price_to_number(price_text)
-        if price is None:
-            continue
-        items[name] = {
-            "price": price,
-            "price_text": price_text,
-            "listings": item.get("sell_listings"),
+    found = {}
+    total_count = 0
+    for start in range(0, MAX_RESULTS, PAGE_SIZE):
+        params = {
+            "query": SEARCH_QUERY, "start": start, "count": PAGE_SIZE,
+            "search_descriptions": 0, "sort_column": "name", "sort_dir": "asc",
+            "appid": APP_ID, "norender": 1, "currency": CURRENCY,
         }
-    return items
+        response = session.get(STEAM_URL, params=params, timeout=30)
+        response.raise_for_status()
+        data = response.json()
+        if not data.get("success"):
+            raise RuntimeError("Steam market search did not return success.")
+        total_count = int(data.get("total_count", total_count))
+        results = data.get("results", [])
+        if not results:
+            break
+        for item in results:
+            name = (item.get("hash_name") or item.get("name") or "").strip()
+            if not name.startswith("Star -") or REGION_FILTER.casefold() not in name.casefold():
+                continue
+            listings = item.get("sell_listings")
+            if listings is not None and int(listings) <= 0:
+                continue
+            price_text = item.get("sell_price_text") or item.get("sell_price")
+            found[name] = {
+                "price_text": price_text or "ä»·æ ¼æä¸å¯ç¨",
+                "price": price_to_number(price_text),
+                "listings": listings,
+            }
+        if start + PAGE_SIZE >= total_count:
+            break
+    return found, total_count
 
 
-def send_telegram(message):
+def load_previous():
+    if not STATE_FILE.exists():
+        return None
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return set(data.get("active_item_names", []))
+    except (json.JSONDecodeError, OSError, AttributeError):
+        print("Saved item history unreadable; treating this as the first scan.")
+        return None
+
+
+def save_current(names):
+    payload = {
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "active_item_names": sorted(names),
+    }
+    STATE_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def send_telegram(session, message):
     if not BOT_TOKEN or not CHAT_ID:
-        print("Telegram credentials missing; message not sent.")
-        print(message)
-        return
+        raise RuntimeError("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID GitHub secret.")
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    response = requests.post(
-        url, data={"chat_id": CHAT_ID, "text": message}, timeout=20
+    response = session.post(
+        url,
+        data={"chat_id": CHAT_ID, "text": message, "disable_web_page_preview": True},
+        timeout=20,
     )
     response.raise_for_status()
     if not response.json().get("ok"):
-        raise RuntimeError("Telegram API returned an unsuccessful response")
-
-
-def load_state():
-    if STATE_FILE.exists():
-        try:
-            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            print("Could not read saved price history; starting fresh.")
-    return {}
+        raise RuntimeError("Telegram API returned an unsuccessful response.")
 
 
 def main():
-    if not BOT_TOKEN or not CHAT_ID:
-        raise RuntimeError(
-            "Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID before starting."
-        )
-
     session = requests.Session()
     session.headers.update(HEADERS)
-    state = load_state()
-    first_run = not bool(state)
+    previous_names = load_previous()
+    current_items, total_count = fetch_star_items(session)
+    current_names = set(current_items)
 
-    print(
-        f"Monitoring NARAKA Star / {REGION_FILTER}; "
-        f"target <= EUR {TARGET_PRICE_EUR:.2f}; every 5 minutes."
-    )
+    # First scan creates a baseline; existing items do not trigger alerts.
+    if previous_names is None:
+        save_current(current_names)
+        print(f"Baseline saved: {len(current_names)} existing Star Non-CN items; no alerts sent.")
+        return
 
-    while True:
-        try:
-            items = fetch_star_items(session)
-            now = datetime.now(timezone.utc).astimezone().strftime(
-                "%Y-%m-%d %H:%M:%S %Z"
-            )
-            print(f"[{now}] Found {len(items)} matching items.")
-            alerts = []
+    new_names = sorted(current_names - previous_names)
+    save_current(current_names)
+    print(f"Steam results: {total_count}; matching items: {len(current_names)}; new: {len(new_names)}.")
 
-            for name, item in items.items():
-                current = item["price"]
-                previous_entry = state.get(name, {})
-                previous = previous_entry.get("price")
-                already_notified = previous_entry.get(
-                    "below_target_notified", False
-                )
+    for name in new_names:
+        item = current_items[name]
+        listing_text = f"\nå¨å®æ°éï¼{item['listings']}" if item["listings"] is not None else ""
+        message = (
+            "ð NARAKA Star æ°ç©åä¸æ¶æé\n"
+            f"ç©åï¼{name}\n"
+            f"å½åä»·æ ¼ï¼{item['price_text']}{listing_text}\n"
+            "çæ¬ç­éï¼Non-CN\n"
+            f"https://steamcommunity.com/market/listings/{APP_ID}/{quote(name)}"
+        )
+        send_telegram(session, message)
 
-                if current <= TARGET_PRICE_EUR and not already_notified:
-                    alerts.append(
-                        "ð¯ NARAKA Star target price reached\n"
-                        f"{name}\nCurrent price: {item['price_text']}\n"
-                        f"Target: EUR {TARGET_PRICE_EUR:.2f} or lower\n"
-                        f"https://steamcommunity.com/market/listings/"
-                        f"{APP_ID}/{quote(name)}"
-                    )
-                    already_notified = True
-                elif current > TARGET_PRICE_EUR:
-                    already_notified = False
-
-                if previous is not None and current < float(previous) and not first_run:
-                    drop = float(previous) - current
-                    alerts.append(
-                        "ð NARAKA Star price drop\n"
-                        f"{name}\nCurrent: {item['price_text']}\n"
-                        f"Previous: EUR {float(previous):.2f}\n"
-                        f"Drop: EUR {drop:.2f}\n"
-                        f"https://steamcommunity.com/market/listings/"
-                        f"{APP_ID}/{quote(name)}"
-                    )
-
-                state[name] = {
-                    "price": current,
-                    "price_text": item["price_text"],
-                    "checked_at": now,
-                    "below_target_notified": already_notified,
-                }
-
-            STATE_FILE.write_text(
-                json.dumps(state, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            first_run = False
-
-            for alert in alerts:
-                send_telegram(alert)
-            if not alerts:
-                print("No new alerts.")
-        except requests.RequestException as exc:
-            print(f"Network/Steam request error: {exc}")
-        except (ValueError, RuntimeError, KeyError) as exc:
-            print(f"Data/configuration error: {exc}")
-        except Exception as exc:
-            print(f"Unexpected error: {exc}")
-
-        time.sleep(INTERVAL_SECONDS)
+    if not new_names:
+        print("No newly detected items.")
 
 
 if __name__ == "__main__":
